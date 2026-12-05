@@ -25,8 +25,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 DB = pathlib.Path(os.environ.get("KSECWATCH_DB") or ROOT / "data" / "ksecwatch.sqlite")
 AGENT = os.environ.get("KSECWATCH_AGENT", "AI")[:60]
 JST = dt.timezone(dt.timedelta(hours=9))
-KIND = {"added": "増えた", "changed": "変わった", "removed": "消えた", "perm": "権限が変わった"}
-LEVEL = {"alert": "知らせた", "note": "記録だけ", "ours": "自社の更新"}
+KIND = {"added": "増えた", "modified": "変わった", "removed": "消えた", "perm": "権限が変わった", "mtime_rollback": "日時が戻された"}   # make_report.py の KIND_JA と同じ
+LEVEL = {"alert": "知らせた", "note": "記録だけ", "ours": "自社の更新", "data": "データの更新", "quiet": "ふつうの作り直し"}
 
 
 def _con():
