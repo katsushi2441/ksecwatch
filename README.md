@@ -44,6 +44,19 @@
 - HTML・SVG の変化と、消えたファイルは記録だけ
 - 日本語の文字に反応する NonPrintableChars と、`@include` に反応する規則は外している
 
+## AI に読ませる窓口（MCP）
+
+Claude Code・Claude Desktop・Codex などの AI から、見張りの記録を**読むだけ**で使えます。「まだ確かめていない疑いと、それぞれ何を見ればいいか教えて」「先週の変化をお客様向けにまとめて」と頼むと、AI が記録を読んで答えます。
+
+```bash
+claude mcp add ksecwatch -- python3 /path/to/ksecwatch/ksecwatch_mcp.py
+# 手元の PC から使うときは ssh 越しに
+claude mcp add ksecwatch -- ssh <サーバー> python3 /path/to/ksecwatch/ksecwatch_mcp.py
+```
+
+道具は `watch_status`（直近の見張りの回と、確かめていない疑いの件数）・`watch_findings`（マルウェアの疑い）・`watch_events`（変化の記録）の3つです。
+データベースを読み取り専用で開くだけで、見張りを動かす・疑いを確認済みにする・レンタルサーバーに触ることはできません（確認済みにするのは、人が中身を見てから `--accept` で行います）。呼び出しは `data/mcp_log.jsonl` に残ります。
+
 ## 使っている OSS
 
 - php-malware-finder の規則（LGPL-3.0。INSTALL.md の手順で取ってくる。この配布物には含めない）

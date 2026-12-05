@@ -17,6 +17,7 @@
 置く       scripts/deploy.py       見張り役・設定・呼び出し口 agent.php を FTPS で置く
 見張る     scripts/watch.py        毎時の見張り・毎日の総点検・全件検査・知らせ・確認済み
 報告       scripts/make_report.py  記録を1枚の HTML にする
+窓口       ksecwatch_mcp.py        AI が記録を読む MCP（読み取り専用で開くだけ）
 決まり     policy.json             データ入れの PHP・作り直されるもの・誤検知の許可（会社ごとの分は config.json の policy_local）
 ```
 
