@@ -68,6 +68,7 @@ def db():
     CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, site TEXT, path TEXT, sha TEXT,
       rules TEXT, ours INTEGER, at TEXT, accepted TEXT, UNIQUE(site, path, sha));
     CREATE TABLE IF NOT EXISTS localidx(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT);
+    CREATE TABLE IF NOT EXISTS pending_mail(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, subject TEXT, body TEXT, error TEXT);
     """)
     return c
 
@@ -204,6 +205,12 @@ def main():
         c.commit()
         print(f'{n}件を確認済みにした')
         return
+    if '--no-mail' not in sys.argv:
+        # メールの設定が無いまま見張ると、見つけた変化を知らせられずに台帳だけ進んでしまう（2026-12-20）
+        miss = [k for k in ('SMTP_HOST', 'SMTP_FROM', 'SMTP_PASSWORD') if not os.environ.get(k)]
+        if miss:
+            sys.exit(f'メールの設定が足りません（{", ".join(miss)}）。.env に書くか、試すだけなら --no-mail を付けてください')
+        resend_pending(c)
     t0 = time.time()
     now = time.strftime('%Y-%m-%d %H:%M:%S')
     action = 'sweep' if '--sweep' in sys.argv else 'full' if '--full' in sys.argv else 'scan'
@@ -283,8 +290,32 @@ def report(found, theirs, action, evs=()):
     lines.append('')
     lines.append(f'確認: cd {ROOT} && .venv/bin/python scripts/watch.py --report')
     head = '不正なプログラムの疑い' if found else '見慣れない変化'
-    mail(f'【Kurage Security Watch】{head}（{action}・{time.strftime("%m/%d %H:%M")}）', '\n'.join(lines))
+    subject = f'【Kurage Security Watch】{head}（{action}・{time.strftime("%m/%d %H:%M")}）'
+    body = '\n'.join(lines)
+    try:
+        mail(subject, body)
+    except Exception as ex:  # noqa: BLE001
+        # 送れなかった知らせは捨てずに残し、次の回の最初に送り直す（台帳はもう進んでいるので、ここで失うと二度と知らせられない）
+        c = db()
+        c.execute('INSERT INTO pending_mail(at, subject, body, error) VALUES (?,?,?,?)',
+                  (time.strftime('%Y-%m-%d %H:%M:%S'), subject, body, f'{type(ex).__name__}: {ex}'))
+        c.commit()
+        print(f'メールを送れませんでした（{type(ex).__name__}: {ex}）。次の回に送り直します', file=sys.stderr)
+        sys.exit(1)
     print('mailed:', ALERT_TO)
+
+
+def resend_pending(c):
+    """前の回に送れなかった知らせを送り直す。送れたものから消す"""
+    for i, at, subject, body in c.execute('SELECT id, at, subject, body FROM pending_mail ORDER BY id').fetchall():
+        try:
+            mail(subject + '（送り直し）', f'※ {at} に送れなかった知らせです。\n\n' + body)
+        except Exception as ex:  # noqa: BLE001
+            print(f'前の回の知らせをまだ送れません（{type(ex).__name__}: {ex}）', file=sys.stderr)
+            return
+        c.execute('DELETE FROM pending_mail WHERE id = ?', (i,))
+        c.commit()
+        print('mailed (resend):', ALERT_TO)
 
 
 if __name__ == '__main__':
