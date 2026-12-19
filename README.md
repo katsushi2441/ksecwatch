@@ -29,7 +29,7 @@
 .venv/bin/python scripts/watch.py --full     # 毎日：中身の指紋を全部取り直して比べる
 .venv/bin/python scripts/watch.py --sweep    # いま置いてある PHP などを全部 YARA にかける（初回・ルールを変えたとき）
 .venv/bin/python scripts/watch.py --report   # 直近の結果と、まだ確かめていない疑い
-.venv/bin/python scripts/watch.py --accept "理由"   # 確かめた疑いを確認済みにする（中身が変われば、また知らせる）
+.venv/bin/python scripts/watch.py --accept "理由"   # まだ確かめていない疑いを「全部まとめて」確認済みにする。1件ずつ中身を見終えてから使う（中身が変われば、また知らせる）
 .venv/bin/python scripts/make_report.py      # outputs/report.html（社内で見る報告ページ）
 .venv/bin/python scripts/deploy.py           # 見張り役を置く（config.php はその場で作り、手元に残さない）
 ```
