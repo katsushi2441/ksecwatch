@@ -4,12 +4,15 @@
 
 置く場所は2つです。
 
-- **見張られる側**：レンタルサーバー（PHP 8.0 以上・FTPS でファイルを置ける・管理者の権限は不要）
+- **見張られる側**：レンタルサーバー（PHP 8.0 以上・PDO SQLite が使える・FTPS（FTP over TLS）でファイルを置ける・管理者の権限は不要）。`scripts/deploy.py` は FTPS だけに対応し、SFTP・暗号なしの FTP では置けません
+  - PHP は**ファイルの持ち主のユーザーで動く設定**にしてください。PHP が別のユーザー（apache など）で動くと、権限 700 の `data/` に台帳を書けず、見張り役がエラーになります
 - **見張る側**：御社の Linux サーバー（Python 3.10 以上・外へ HTTPS とメールを出せる）。サイトの中身や記録は、ここにだけ残ります
 
 ## 1. 見張る側を用意する
 
 ```
+git clone https://github.com/katsushi2441/ksecwatch.git
+cd ksecwatch
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 mkdir -p rules && curl -sL https://github.com/jvoisin/php-malware-finder/archive/refs/heads/master.tar.gz | tar xz -C rules
 ```
@@ -23,6 +26,8 @@ mkdir -p rules && curl -sL https://github.com/jvoisin/php-malware-finder/archive
    - `server.ftp_home` は**公開フォルダの外**にします（公開フォルダの中に置くと、台帳が外から読めるおそれがあります）
    - `local_dirs` には、サイトに上げる前のファイルが置いてある手元のフォルダを書きます。ここと中身が同じファイルは「自社の更新」として知らせません
 2. `.env.example` を `.env` に写し、合言葉（`openssl rand -hex 32`）・FTP・メールの値を書く。`.env` と `config.json` は人に渡さない
+   - メールは **SMTP over SSL（465番）だけ**に対応します（STARTTLS の 587番は不可）。`SMTP_USER` が空なら `SMTP_FROM` でログインします
+   - メールの設定が空・誤りのまま `--no-mail` を付けずに動かすと、知らせるものがあったときに送信でエラーになり、**その変化は次の回にはもう知らせません**（台帳は更新済みのため）。メールが届くことを手順5で必ず確かめてください
 
 ## 3. 見張り役を置く
 
@@ -33,6 +38,20 @@ mkdir -p rules && curl -sL https://github.com/jvoisin/php-malware-finder/archive
 **確認**：
 - `curl -s -o /dev/null -w '%{http_code}' -X POST <agent_url>` が **404** になること（署名の無い呼び出しは断る）
 - `.venv/bin/python scripts/agent_call.py scan` が `"ok": true` を返し、初回は `baseline: true`（台帳を作っただけ）になること
+
+出力の例（初回）：
+
+```
+{
+ "ok": true,
+ "action": "scan",
+ "sites": {
+  "www.example.co.jp": {"files": 4, "hashed": 4, "baseline": true, "sec": 0}
+ },
+ "events": [],
+ "events_total": 0
+}
+```
 
 ## 4. いま置いてあるものを全部検査する（初回だけ）
 
@@ -51,7 +70,16 @@ cron の例：
 35 4 * * * cd /path/to/ksecwatch && .venv/bin/python scripts/watch.py --full >> outputs/watch.log 2>&1
 ```
 
-**確認**：試しに公開フォルダへ中身の無害な PHP（`<?php echo 1;`）を1本置き、次の見張りで `alert` として出ること。`--no-mail` を外した実行で、`alert_to` の受信箱に**メールが届いたこと**まで確かめてから、その PHP を消してください。
+**確認**：試しに公開フォルダへ中身の無害な PHP（`<?php echo 1;`）を1本置き、次の見張りで `alert` として出ること。
+
+```
+$ .venv/bin/python scripts/watch.py --no-mail
+scan: 5件・変化 1件（知らせる 1件）・見つかった 0件・サーバー 0.01秒・全体 0.1秒
+  alert 増えた www.example.co.jp/test.php
+```
+
+行の先頭は扱いの種類です。`alert`＝知らせる、`ours`＝手元（`local_dirs`）と同じ中身なので自社の更新、`note`＝HTML・SVG の変化や消えたファイル（記録だけ）、`data`・`quiet`＝policy.json の決まりで知らせないもの。不正なプログラムの疑い（YARA）は「見つかった」の件数と `--report` に出ます。
+`--no-mail` を外した実行で、`alert_to` の受信箱に**メールが届いたこと**まで確かめてから、その PHP を消してください。
 
 ## 6. 記録を見る
 
