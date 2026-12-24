@@ -69,6 +69,7 @@ def db():
       rules TEXT, ours INTEGER, at TEXT, accepted TEXT, UNIQUE(site, path, sha));
     CREATE TABLE IF NOT EXISTS localidx(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT);
     CREATE TABLE IF NOT EXISTS pending_mail(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, subject TEXT, body TEXT, error TEXT);
+    CREATE TABLE IF NOT EXISTS unread(site TEXT, path TEXT, reason TEXT, at TEXT, tries INTEGER, size INTEGER, PRIMARY KEY(site, path));
     """)
     return c
 
@@ -122,31 +123,85 @@ def check(data):
     return out
 
 
+EMPTY_SHA = hashlib.sha256(b'').hexdigest()
+FETCH_FAIL_MAX = 40        # 1回の実行で、取り寄せの失敗がこの回数か、失敗にかかった秒数の合計が FETCH_FAIL_SEC を超えたら、残りは次の回に回す
+FETCH_FAIL_SEC = 300
+RETRY_MAX = 400            # 前の回に中身を確かめられなかったものを、1回に調べ直す数
+GONE = ('gone', 'not_in_manifest')   # 調べる前に消えていた
+_fail = {'n': 0, 'sec': 0.0}
+
+
+def why(ex):
+    return f'{type(ex).__name__}: {ex}'[:160]
+
+
 def fetch(items):
-    """中身をもらう。1回 8MB までなので、残り（more）は続けて頼む"""
-    while items:
-        r = call('fetch', files=items)
-        for x in r['files']:
-            yield x
-        items = r.get('more') or []
+    """中身をもらう。1回 8MB までなので、残り（more）は続けて頼む。
+    失敗したら半分ずつに分けて頼み直し、取れないファイルだけ {'failed': 理由} で返す（ほかのファイルは続ける）"""
+    todo = [items] if items else []
+    while todo:
+        part = todo.pop()
+        if _fail['n'] >= FETCH_FAIL_MAX or _fail['sec'] >= FETCH_FAIL_SEC:
+            for site, path in part:
+                yield {'site': site, 'path': path, 'failed': 'サーバーから中身を取り寄せられない'}
+            continue
+        t = time.time()
+        try:
+            r = call('fetch', files=part)
+            got, more = r['files'], r.get('more') or []
+            if not got:
+                raise ValueError('中身が返ってこない')
+            back = {(x['site'], x['path']) for x in got} | {tuple(x) for x in more}
+        except Exception as ex:  # noqa: BLE001
+            _fail['n'] += 1
+            _fail['sec'] += time.time() - t
+            if len(part) == 1:
+                yield {'site': part[0][0], 'path': part[0][1], 'failed': why(ex)}
+            else:
+                todo += [part[len(part) // 2:], part[:len(part) // 2]]
+                time.sleep(min(_fail['n'], 5) * 0.2)
+            continue
+        yield from got
+        for site, path in part:
+            if (site, path) not in back:
+                yield {'site': site, 'path': path, 'failed': '中身が返ってこない'}
+        if more:
+            todo.append([list(x) for x in more])
 
 
-def inspect(c, run_id, items, ours_shas):
-    """中身を取って調べ、新しく見つかったものを返す。データ入れの PHP は止めの1行を、ほかは YARA で見る"""
-    new = []
+def inspect(c, run_id, items, ours_shas, sizes):
+    """中身を取って調べ、（新しく見つかったもの, 中身を確かめられなかったもの, 確かめが済んだもの）を返す。
+    データ入れの PHP は止めの1行を、ほかは YARA で見る。1つのファイルで失敗しても、残りは続ける"""
+    new, unread, done = [], [], []
     for x in fetch(items):
-        if 'gz' not in x:
-            if match(x['path'], POLICY['data_php']['paths']) and x.get('error') == 'too_large':
-                hits = ['データ入れの PHP が大きすぎて中身を確かめられない（%s バイト）' % x.get('size')]
-                x['sha'] = ''
-            else:
-                continue
+        key = (x['site'], x['path'])
+        is_data = match(x['path'], POLICY['data_php']['paths'])
+        if 'failed' in x:
+            unread.append({'site': key[0], 'path': key[1], 'reason': x['failed']})
+            continue
+        if x.get('error') in GONE:
+            unread.append({'site': key[0], 'path': key[1], 'reason': '調べる前に消えていた', 'gone': True})
+            continue
+        if x.get('error') == 'too_large' and is_data:
+            hits = ['データ入れの PHP が大きすぎて中身を確かめられない（%s バイト）' % x.get('size')]
+            x['sha'] = ''
+        elif 'gz' not in x:
+            reason = '5MB を超えるので中身を見ていない' if x.get('error') == 'too_large' else str(x.get('error') or '中身が返ってこない')
+            unread.append({'site': key[0], 'path': key[1], 'reason': reason, 'final': x.get('error') == 'too_large'})
+            continue
         else:
-            data = gzip.decompress(base64.b64decode(x['gz']))
-            if match(x['path'], POLICY['data_php']['paths']):
-                hits = [] if guarded(data) else ['データ入れの PHP の先頭の止めが崩れている／止めのあとに PHP がある']
-            else:
-                hits = [h for h in check(data) if not allowed(x['path'], h)]
+            try:
+                data = gzip.decompress(base64.b64decode(x['gz']))
+                if x['sha'] == EMPTY_SHA and sizes.get(key):
+                    raise ValueError('サーバーの中でファイルを読めない')
+                if is_data:
+                    hits = [] if guarded(data) else ['データ入れの PHP の先頭の止めが崩れている／止めのあとに PHP がある']
+                else:
+                    hits = [h for h in check(data) if not allowed(x['path'], h)]
+            except Exception as ex:  # noqa: BLE001
+                unread.append({'site': key[0], 'path': key[1], 'reason': why(ex)})
+                continue
+        done.append(key)
         if not hits:
             continue
         ours = int(x['sha'] in ours_shas)
@@ -155,7 +210,24 @@ def inspect(c, run_id, items, ours_shas):
         if cur.rowcount:
             new.append({'site': x['site'], 'path': x['path'], 'rules': hits, 'ours': ours})
     c.commit()
-    return new
+    return new, unread, done
+
+
+def keep_unread(c, unread, done, sizes):
+    """中身を確かめられなかったものを残し（次の回に調べ直す）、確かめが済んだものを外す。初めて残したものだけを返す"""
+    c.executemany('DELETE FROM unread WHERE site = ? AND path = ?', done)
+    first = []
+    for x in unread:
+        if x.get('final') or x.get('gone'):      # 大きすぎるもの・もう無いものは、調べ直しても同じなので残さない
+            c.execute('DELETE FROM unread WHERE site = ? AND path = ?', (x['site'], x['path']))
+            if x.get('final'):
+                first.append(x)
+        elif c.execute('UPDATE unread SET reason = ?, tries = tries + 1 WHERE site = ? AND path = ?', (x['reason'], x['site'], x['path'])).rowcount == 0:
+            c.execute('INSERT INTO unread(site, path, reason, at, tries, size) VALUES (?,?,?,?,1,?)',
+                      (x['site'], x['path'], x['reason'], time.strftime('%Y-%m-%d %H:%M:%S'), sizes.get((x['site'], x['path']))))
+            first.append(x)
+    c.commit()
+    return first
 
 
 def level(e, ours_shas):
@@ -195,6 +267,11 @@ def main():
         print(f'まだ確かめていない疑い {n}件')
         for r in c.execute('SELECT site, path, rules, at FROM findings WHERE accepted IS NULL ORDER BY id DESC LIMIT 50'):
             print(' ', r)
+        n = c.execute('SELECT COUNT(*) FROM unread').fetchone()[0]
+        if n:
+            print(f'中身を確かめられていないファイル {n}件（次の回に調べ直す）')
+            for r in c.execute('SELECT site, path, reason, at, tries FROM unread ORDER BY at DESC LIMIT 50'):
+                print(' ', r)
         return
     if '--accept' in sys.argv:
         i = sys.argv.index('--accept')
@@ -219,25 +296,29 @@ def main():
     ours_shas = local_shas(c)
 
     if action == 'sweep':
-        cursor, items, nfiles = '', [], 0
+        cursor, sized, nfiles = '', [], 0
         while True:
             r = call('list', cursor=cursor)
-            items += [[s, p] for s, p, size, sha, *_ in r['rows'] if size and size <= 5 * 1024 * 1024 and sha not in ours_shas]
+            sized += [[s, p, size] for s, p, size, sha, *_ in r['rows'] if size and size <= 5 * 1024 * 1024 and sha not in ours_shas]
             nfiles += len(r['rows'])
             if not r['cursor']:
                 break
             cursor = r['cursor']
-        found = []
+        found, unread = [], []
+        sizes = {(s, p): size for s, p, size in sized}
+        items = [[s, p] for s, p, _ in sized]
         for k in range(0, len(items), 400):
-            found += inspect(c, run_id, items[k:k + 400], ours_shas)
+            f, u, done = inspect(c, run_id, items[k:k + 400], ours_shas, sizes)
+            found += f
+            unread += keep_unread(c, u, done, sizes)
             print(f'  {min(k + 400, len(items))} / {len(items)}（見つかった {len(found)}）', flush=True)
         c.execute('UPDATE runs SET sec=?, files=?, events=0, theirs=?, findings=?, note=? WHERE id=?',
-                  (round(time.time() - t0, 1), nfiles, len(items), len(found), '手元と同じ中身のものは除いて調べた', run_id))
+                  (round(time.time() - t0, 1), nfiles, len(items), len(found), '手元と同じ中身のものは除いて調べた' + (f'・中身を確かめられなかった {len(unread)}件' if unread else ''), run_id))
         c.commit()
         print(f'台帳の PHP など {nfiles}件のうち、手元に同じ中身が無い {len(items)}件を調べた。見つかった {len(found)}件')
         for x in found:
             print(' ', x)
-        report(found, [], action)
+        report(found, [], action, unread=unread)
         return
 
     try:
@@ -256,18 +337,38 @@ def main():
         if e['level'] == 'alert':
             theirs.append(e)
     c.commit()
-    found = inspect(c, run_id, [[e['site'], e['path']] for e in evs if e['kind'] in ('added', 'modified')], ours_shas)
+    items = [[e['site'], e['path']] for e in evs if e['kind'] in ('added', 'modified')]
+    seen = {tuple(x) for x in items}
+    # 前の回に中身を確かめられなかったものも、一緒に調べ直す
+    sizes = {(s, p): size for s, p, size in c.execute('SELECT site, path, size FROM unread ORDER BY tries, at LIMIT ?', (RETRY_MAX,))}
+    items += [list(k) for k in sizes if k not in seen]
+    sizes.update({(e['site'], e['path']): e.get('size') for e in evs if e['kind'] in ('added', 'modified')})
+    found, unread, done = inspect(c, run_id, items, ours_shas, sizes)
+    # 手元と同じ中身だと指紋で分かっているものは、取り寄せられなくても構わない
+    same = {(e['site'], e['path']) for e in evs if e['level'] == 'ours'}
+    done += [(x['site'], x['path']) for x in unread if (x['site'], x['path']) in same]
+    unread = [x for x in unread if (x['site'], x['path']) not in same]
+    reasons = {(x['site'], x['path']): x['reason'] for x in unread}
+    for e in theirs:
+        if e['kind'] != 'removed' and (e['site'], e['path']) in reasons:
+            e['unread'] = reasons[(e['site'], e['path'])]
+    told = {(e['site'], e['path']) for e in theirs}   # 上の「当社のデプロイではない変化」に書くもの
+    told |= {(e['site'], e['path']) for e in evs if e['level'] == 'quiet' and reasons.get((e['site'], e['path']), '').startswith('5MB')}   # 作り直されるのがふつうの大きなファイルは記録だけ
+    unread_new = [x for x in keep_unread(c, unread, done, sizes) if (x['site'], x['path']) not in told]
     base = [k for k, v in r['sites'].items() if v.get('baseline')]
     note = ('台帳を作成: ' + ','.join(base)) if base else ''
     if r['events_total'] > len(evs):
         note += f" 変化 {r['events_total']}件のうち {len(evs)}件だけ受け取った"
+    n_unread = sum(1 for x in unread if not x.get('gone'))
+    if n_unread:
+        note += f' 中身を確かめられなかった {n_unread}件'
     c.execute('UPDATE runs SET sec=?, files=?, events=?, theirs=?, findings=?, note=? WHERE id=?',
               (round(time.time() - t0, 1), nfiles, r['events_total'], len(theirs), len(found), note.strip(), run_id))
     c.commit()
     print(f"{action}: {nfiles}件・変化 {r['events_total']}件（知らせる {len(theirs)}件）・見つかった {len(found)}件・サーバー {r['sec']}秒・全体 {time.time() - t0:.1f}秒 {note}")
     for e in evs[:40]:
         print(' ', e['level'], KIND_JA.get(e['kind'], e['kind']), e['site'] + e['path'])
-    report(found, theirs, action, evs)
+    report(found, theirs, action, evs, unread_new)
 
 
 FAIL_NOTE = '見張れなかった'
@@ -320,8 +421,8 @@ def recovered(c, run_id):
                      f'続けて {n}回 呼べなかった見張り役が、また動いています。止まっていたあいだの変化は、この回でまとめて比べます。')
 
 
-def report(found, theirs, action, evs=()):
-    if '--no-mail' in sys.argv or not (found or theirs):
+def report(found, theirs, action, evs=(), unread=()):
+    if '--no-mail' in sys.argv or not (found or theirs or unread):
         return
     lines = []
     if found:
@@ -333,7 +434,19 @@ def report(found, theirs, action, evs=()):
         lines.append(f'■ 当社のデプロイではない変化 {len(theirs)}件（PHP・JavaScript・.htaccess など。手元に同じ中身のファイルが無い）')
         for e in theirs[:80]:
             lines.append(f"  {KIND_JA.get(e['kind'], e['kind'])}  {e['site']}{e['path']}  {e.get('mtime', '')} 権限{e.get('mode', '')}"
-                         + (f"（前 {e['old_mode']}）" if e.get('old_mode') else ''))
+                         + (f"（前 {e['old_mode']}）" if e.get('old_mode') else '')
+                         + (f"  ※中身を確かめられませんでした（{e['unread']}）" if e.get('unread') else ''))
+        n = sum(1 for e in theirs if e.get('unread'))
+        if n:
+            lines.append(f'  ※の付いた変化 {n}件は、不正なプログラムかどうかをまだ見ていません。')
+        lines.append('')
+    if unread:
+        lines.append(f'■ 中身を確かめられませんでした {len(unread)}件（変化はありましたが、不正なプログラムかどうかをまだ見ていません）')
+        for x in unread[:50]:
+            lines.append(f"  {x['site']}{x['path']}  {x['reason']}")
+        lines.append('')
+    if any(not x.get('final') for x in unread) or any(e.get('unread') for e in theirs):
+        lines.append('取り寄せられなかったものは、次の回から自動で調べ直します。疑いがあれば知らせます。調べ直しても取れないあいだは、記録（--report）に残ります。5MB を超えるものは調べ直さないので、サーバーで確かめてください。')
         lines.append('')
     rest = {}
     for e in evs:
@@ -344,7 +457,7 @@ def report(found, theirs, action, evs=()):
         lines.append('（ほかに記録だけしたもの：' + '・'.join(f'{ja[k]} {n}件' for k, n in rest.items()) + '）')
     lines.append('')
     lines.append(f'確認: cd {ROOT} && .venv/bin/python scripts/watch.py --report')
-    head = '不正なプログラムの疑い' if found else '見慣れない変化'
+    head = '不正なプログラムの疑い' if found else '見慣れない変化' if theirs else '中身を確かめられない変化'
     subject = f'【Kurage Security Watch】{head}（{action}・{time.strftime("%m/%d %H:%M")}）'
     body = '\n'.join(lines)
     try:

@@ -72,6 +72,14 @@ def render(c, now=None, title='Kurage Security Watch 見張りの記録'):
         out.append('<p>ありません。</p>')
     out.append('</section>')
 
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unread'").fetchone():
+        ur = c.execute('SELECT at, site, path, reason FROM unread ORDER BY at DESC').fetchall()
+        if ur:
+            out.append(f'<section class="card"><h2>中身を確かめられていないファイル（{len(ur)}件・次の回に調べ直す）</h2><div class="tbl"><table><tr><th>日時</th><th>場所</th><th>理由</th></tr>')
+            for at, site, path, reason in ur[:50]:
+                out.append(f'<tr><td>{h(at)}</td><td class="path">{h(site + path)}</td><td>{h(reason)}</td></tr>')
+            out.append('</table></div></section>')
+
     rows = c.execute('''SELECT r.at, e.site, e.path, e.kind, e.level, e.mode, e.old_mode FROM events e JOIN runs r ON r.id = e.run_id
                         ORDER BY e.id DESC LIMIT 20''').fetchall()
     out.append('<section class="card"><h2>最近の変化</h2><div class="tbl"><table><tr><th>日時</th><th>場所</th><th>何が</th><th>扱い</th></tr>')
