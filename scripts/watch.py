@@ -240,7 +240,12 @@ def main():
         report(found, [], action)
         return
 
-    r = call(action)
+    try:
+        r = call(action)
+    except Exception as ex:  # noqa: BLE001
+        unreachable(c, run_id, action, ex, t0)
+        sys.exit(1)
+    recovered(c, run_id)
     evs = r['events']
     nfiles = sum(v['files'] for v in r['sites'].values())
     theirs = []
@@ -263,6 +268,56 @@ def main():
     for e in evs[:40]:
         print(' ', e['level'], KIND_JA.get(e['kind'], e['kind']), e['site'] + e['path'])
     report(found, theirs, action, evs)
+
+
+FAIL_NOTE = '見張れなかった'
+FAIL_MAIL_AT = 2   # 続けて何回見張れなかったら知らせるか（1回だけの通信の途切れでは知らせない）
+
+
+def fail_streak(c, before_id):
+    """この回より前に、続けて何回見張れていないか"""
+    n = 0
+    for (note,) in c.execute("SELECT note FROM runs WHERE action IN ('scan','full') AND id < ? ORDER BY id DESC LIMIT 1000", (before_id,)):
+        if not (note or '').startswith(FAIL_NOTE):
+            break
+        n += 1
+    return n
+
+
+def send_or_keep(subject, body):
+    """知らせを送る。送れなければ残して、次の回に送り直す"""
+    if '--no-mail' in sys.argv:
+        return
+    try:
+        mail(subject, body)
+    except Exception as ex:  # noqa: BLE001
+        c = db()
+        c.execute('INSERT INTO pending_mail(at, subject, body, error) VALUES (?,?,?,?)',
+                  (time.strftime('%Y-%m-%d %H:%M:%S'), subject, body, f'{type(ex).__name__}: {ex}'))
+        c.commit()
+        print(f'メールを送れませんでした（{type(ex).__name__}: {ex}）。次の回に送り直します', file=sys.stderr)
+        return
+    print('mailed:', ALERT_TO)
+
+
+def unreachable(c, run_id, action, ex, t0):
+    """見張り役を呼べなかった回を記録し、続けて FAIL_MAIL_AT 回になったときに1度だけ知らせる"""
+    why = f'{type(ex).__name__}: {ex}'
+    c.execute('UPDATE runs SET sec=?, note=? WHERE id=?', (round(time.time() - t0, 1), f'{FAIL_NOTE}（{why}）'[:300], run_id))
+    c.commit()
+    n = fail_streak(c, run_id) + 1
+    print(f'{action}: {FAIL_NOTE}（{why}）・続けて {n}回', file=sys.stderr)
+    if n == FAIL_MAIL_AT:
+        send_or_keep(f'【Kurage Security Watch】見張りが止まっています（{time.strftime("%m/%d %H:%M")}）',
+                     f'見張り役を続けて {n}回 呼べませんでした。このあいだの変化は見ていません。\n\n理由: {why}\n\n'
+                     'サイトが開くか、見張り役と呼び出し口がサーバーに残っているかを確かめてください。直るまで、この知らせは繰り返しません。')
+
+
+def recovered(c, run_id):
+    n = fail_streak(c, run_id)
+    if n >= FAIL_MAIL_AT:
+        send_or_keep(f'【Kurage Security Watch】見張りが戻りました（{time.strftime("%m/%d %H:%M")}）',
+                     f'続けて {n}回 呼べなかった見張り役が、また動いています。止まっていたあいだの変化は、この回でまとめて比べます。')
 
 
 def report(found, theirs, action, evs=()):

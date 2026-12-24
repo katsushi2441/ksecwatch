@@ -44,11 +44,11 @@ def render(c, now=None, title='Kurage Security Watch 見張りの記録'):
     """報告の本文（<div class="wrap"> の中身）を返す"""
     now = now or time.strftime('%Y-%m-%d %H:%M:%S')
     day_ago = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.mktime(time.strptime(now, '%Y-%m-%d %H:%M:%S')) - 86400))
-    last = c.execute("SELECT at, action, files, sec FROM runs WHERE action IN ('scan','full') ORDER BY id DESC LIMIT 1").fetchone()
+    last = c.execute("SELECT at, action, files, sec FROM runs WHERE action IN ('scan','full') AND files IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     n24 = c.execute('SELECT COUNT(*) FROM events e JOIN runs r ON r.id = e.run_id WHERE r.at > ?', (day_ago,)).fetchone()[0]
     a24 = c.execute("SELECT COUNT(*) FROM events e JOIN runs r ON r.id = e.run_id WHERE r.at > ? AND e.level = 'alert'", (day_ago,)).fetchone()[0]
     open_f = c.execute('SELECT site, path, rules, at FROM findings WHERE accepted IS NULL ORDER BY id DESC').fetchall()
-    runs24 = c.execute('SELECT COUNT(*) FROM runs WHERE at > ?', (day_ago,)).fetchone()[0]
+    runs24 = c.execute('SELECT COUNT(*) FROM runs WHERE at > ? AND files IS NOT NULL', (day_ago,)).fetchone()[0]
     out = []
     kpi = [(f"{last[2]:,}" if last else '-', '見張っているファイル', ''),
            (str(runs24), '直近24時間の見張り（回）', ''),
@@ -58,6 +58,10 @@ def render(c, now=None, title='Kurage Security Watch 見張りの記録'):
     if last:
         out.append(f'<p class="muted">最後の見張り：{h(last[0])}（{h(ACTION_JA.get(last[1], last[1]))}・サーバーの中で {h(last[3])} 秒）。直近24時間の変化は {n24} 件で、そのうち自社の更新や記録だけのものを除いた {a24} 件を知らせました。</p>')
 
+    miss = c.execute("""SELECT COUNT(*), MAX(at) FROM runs WHERE action IN ('scan','full') AND files IS NULL
+                        AND id > COALESCE((SELECT MAX(id) FROM runs WHERE action IN ('scan','full') AND files IS NOT NULL), 0)""").fetchone()
+    if miss[0]:
+        out.append(f'<p class="tag bad">いま見張れていません（続けて {miss[0]}回・最後に試した日時 {h(miss[1])}）</p>')
     out.append('<section class="card"><h2>不正なプログラムの疑い（まだ確かめていないもの）</h2>')
     if open_f:
         out.append('<div class="tbl"><table><tr><th>見つけた日時</th><th>場所</th><th>反応した規則</th></tr>')
