@@ -9,6 +9,8 @@ cp scripts/{agent_call.py,deploy.py,watch.py,make_report.py,ksw_config.py} "$d/s
 cp ksecwatch_mcp.py "$d/"
 cp config.example.json .env.example policy.json requirements.txt README.md INSTALL.md CLAUDE.md AGENTS.md LICENSE "$d/"
 printf 'config.json\n.env\ndata/\n.venv/\nrules/\noutputs/\n__pycache__/\n' > "$d/.gitignore"
-grep -rq "FTP_PASS=.\|aixec/.env\|exbridge_jp\|kojima\|katsushi" "$d" && { echo "社内の設定の痕跡がある。止める" >&2; grep -rn "FTP_PASS=.\|aixec/.env\|exbridge_jp\|kojima\|katsushi" "$d" >&2; exit 1; } || true
+# 公開リポジトリの URL（github.com/katsushi2441/ksecwatch）だけは INSTALL.md の入手の手順に書いてあるので除く
+hit=$(grep -rn "FTP_PASS=.\|aixec/.env\|exbridge_jp\|kojima\|katsushi" "$d" | grep -v "https://github.com/katsushi2441/ksecwatch" || true)
+[ -z "$hit" ] || { echo "社内の設定の痕跡がある。止める" >&2; echo "$hit" >&2; exit 1; }
 mkdir -p outputs; rm -f "$out"; (cd "$tmp" && zip -qr - kurage-security-watch) > "$out"; rm -rf "$tmp"
 unzip -l "$out"
