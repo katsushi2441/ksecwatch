@@ -62,6 +62,12 @@ def render(c, now=None, title='Kurage Security Watch 見張りの記録'):
                         AND id > COALESCE((SELECT MAX(id) FROM runs WHERE action IN ('scan','full') AND files IS NOT NULL), 0)""").fetchone()
     if miss[0]:
         out.append(f'<p class="tag bad">いま見張れていません（続けて {miss[0]}回・最後に試した日時 {h(miss[1])}）</p>')
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state'").fetchone():
+        st = dict(c.execute('SELECT k, v FROM state'))
+        if int(st.get('left') or 0):
+            out.append(f'<p class="tag bad" style="white-space:normal">変化の残りがあります（{int(st["left"]):,}件。次の回に続きから調べます）</p>')
+        if int(st.get('lost') or 0):
+            out.append(f'<p class="tag bad" style="white-space:normal">受け取れなかった変化があります（{int(st["lost"]):,}件・最後は {h(st.get("lost_at"))}。全部の検査（--sweep）を動かしてください）</p>')
     out.append('<section class="card"><h2>不正なプログラムの疑い（まだ確かめていないもの）</h2>')
     if open_f:
         out.append('<div class="tbl"><table><tr><th>見つけた日時</th><th>場所</th><th>反応した規則</th></tr>')
